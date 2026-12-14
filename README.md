@@ -37,6 +37,15 @@ side by side on different GPUs. If no other GPU has room for the whole model,
 the second request shares option 1 (still faster than half on the CPU).
 Turn this off with `ROUTER_SPREAD=false`.
 
+**Idle models move up:** a model left loaded on a lower option (because option 1
+was busy when it was loaded) is moved to the higher GPU as soon as that GPU has
+been free for the stable window with room for all of it, and nothing runs on
+the model's option. It keeps its context size and keep-alive, and the old copy
+is unloaded, so the next request starts on the fast GPU. Models a client asked
+to run on the CPU (`num_gpu: 0`) stay there. Turn this off with
+`ROUTER_IDLE_MOVE=false`. `GET /router/status` shows every option with its
+loaded models and the last moves.
+
 While an answer is being written on a lower option, the router keeps checking
 the options above it. As soon as one is free for 15 seconds, it **stops the
 answer, loads the model there and continues the same answer** where it stopped.
@@ -104,6 +113,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 | `ROUTER_STABLE_SECONDS` | how long a GPU must be free before it is used | `15` |
 | `ROUTER_BUSY_PERCENT` | load of other programs that makes a GPU busy | `20` |
 | `ROUTER_SPREAD` | run parallel requests on different GPUs | `true` |
+| `ROUTER_IDLE_MOVE` | move idle models to a higher GPU once it is free | `true` |
 | `ROUTER_MIN_FIT` | share of a model a GPU must hold to run it partly on the CPU | `0.5` |
 | `ROUTER_MARGIN_MB` | memory needed on top of the model file (context) | `1024` |
 | `ROUTER_BASE_PORT` | first internal port (one per route, inside the container) | `11500` |

@@ -479,6 +479,7 @@ func main() {
 		log.Printf("option %d: %s", r.n, r.name)
 	}
 	go monitor()
+	go idleMover()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
@@ -504,6 +505,8 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		mergePS(w)
 	case "/router/net":
 		netStatus(w)
+	case "/router/status":
+		routerStatus(w)
 	default:
 		switch r.URL.Path {
 		case "/api/pull", "/api/create", "/api/delete", "/api/copy":
@@ -621,6 +624,7 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	var why string
 	if c := cpuRoute(); clientCPU && c != nil {
 		t, why = c, "client asked for CPU"
+		cpuAsked.Store(normName(model), true)
 	} else if clientCPU {
 		t, why = routes[0], "client asked for CPU"
 	} else {
