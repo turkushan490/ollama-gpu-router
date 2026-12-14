@@ -123,6 +123,15 @@ All normal Ollama variables (`OLLAMA_KEEP_ALIVE`, `OLLAMA_FLASH_ATTENTION`,
 - The OpenAI endpoints (`/v1/...`) and embeddings pick a route at the start.
 - `/api/ps` lists the loaded models of every route. Pull, delete and the other
   endpoints go to option 1.
+- `GET /router/net` lists the container's open connections to addresses
+  outside your LAN, Docker and VPN ranges, plus how many downloads (`pulls`)
+  run right now. A privacy check can read it while a model answers: a model
+  file alone never opens a connection, so anything there besides a download
+  is worth a look.
+
+```json
+{"readable": true, "outside": [], "pulls": 0}
+```
 - `docker logs` shows each decision:
 
 ```
