@@ -351,7 +351,20 @@ func generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t, why := choose(model)
+	// The client asked for CPU only (num_gpu 0): respect that, never move it.
+	clientCPU := false
+	if o, ok := req["options"].(map[string]any); ok {
+		if n, ok := o["num_gpu"].(float64); ok && n == 0 {
+			clientCPU = true
+		}
+	}
+	var t target
+	var why string
+	if clientCPU {
+		t, why = target{"CPU", *slowURL, false, true}, "client asked for CPU"
+	} else {
+		t, why = choose(model)
+	}
 	log.Printf("%s %s -> %s (%s)", r.URL.Path, model, t.name, why)
 	clientStream := req["stream"] != false
 
@@ -360,14 +373,11 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	if t.cpu {
 		setOpt(up, "num_gpu", 0)
 	}
-	canSwitch := !t.fast && !empty && !set(req["format"]) && !set(req["tools"]) &&
+	// Tool requests may move too, as long as no tool call was written yet.
+	canSwitch := !t.fast && !clientCPU && !empty && !set(req["format"]) &&
 		!set(req["raw"]) && !set(req["suffix"]) && !set(req["context"]) && !set(req["template"])
-	if !t.fast && !canSwitch {
-		keys := make([]string, 0, len(req))
-		for k := range req {
-			keys = append(keys, k)
-		}
-		log.Printf("%s %s: cannot move this answer later (request has %v)", r.URL.Path, model, keys)
+	if !t.fast && !clientCPU && !canSwitch {
+		log.Printf("%s %s: this answer stays on %s (format/raw/suffix/context/template set)", r.URL.Path, model, t.name)
 	}
 
 	ctx1, cancel1 := context.WithCancel(r.Context())
@@ -447,6 +457,7 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 	var path string
 	var up map[string]any
 	convert := false
+	prev := a.tokens
 	if a.tokens == 0 {
 		path, up = r.URL.Path, clone(req)
 	} else {
@@ -513,6 +524,12 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 			} else {
 				a.addGen(c)
 			}
+			if c["done"] == true && prev > 0 {
+				// Count the tokens written before the switch as well.
+				n, _ := c["eval_count"].(float64)
+				c["eval_count"] = int(n) + prev
+				line = withField(line, "eval_count", int(n)+prev)
+			}
 			a.last = c
 			out.line(line)
 			if c["done"] == true || c["error"] != nil {
@@ -524,6 +541,16 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 		}
 	}
 	out.finish(a, isChat)
+}
+
+// withField sets one top-level field of a JSON line, keeping other bytes as they are.
+func withField(line []byte, k string, v any) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(line, &m) != nil {
+		return line
+	}
+	m[k] = mustJSON(v)
+	return append(mustJSON(m), '\n')
 }
 
 // chatLineToGen turns one /api/chat stream line into an /api/generate line.

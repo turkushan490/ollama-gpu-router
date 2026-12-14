@@ -25,8 +25,10 @@ busy when its encoder/decoder or (while the router is not using it) its compute
 load is above 20 %, or when it lacks free VRAM for the model.
 
 `/api/chat` and `/api/generate` can move mid-answer. They are not moved while
-the model is still thinking, and never for requests with `format`, `tools`,
-`raw`, `suffix`, `context` or `template`. The OpenAI endpoints and embeddings
+the model is still thinking or once it has written a tool call, and never for
+requests with `format`, `raw`, `suffix`, `context` or `template`. Requests
+with `options.num_gpu: 0` stay on the CPU. After a move, `eval_count` counts
+the tokens of both parts. The OpenAI endpoints and embeddings
 pick a GPU at the start only. `/api/ps` lists models of both instances; all
 other endpoints go to the fast instance (same model folder).
 
