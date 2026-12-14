@@ -107,6 +107,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 | `ROUTER_MIN_FIT` | share of a model a GPU must hold to run it partly on the CPU | `0.5` |
 | `ROUTER_MARGIN_MB` | memory needed on top of the model file (context) | `1024` |
 | `ROUTER_BASE_PORT` | first internal port (one per route, inside the container) | `11500` |
+| `ROUTER_NETWATCH` | watch which connections leave the container (see below) | `true` |
 
 All normal Ollama variables (`OLLAMA_KEEP_ALIVE`, `OLLAMA_FLASH_ATTENTION`,
 `OLLAMA_KV_CACHE_TYPE`…) work as usual and apply to every route.
@@ -129,6 +130,27 @@ All normal Ollama variables (`OLLAMA_KEEP_ALIVE`, `OLLAMA_FLASH_ATTENTION`,
 /api/chat qwen3.5:4b -> option 2 GPU 1 (NVIDIA GeForce GTX 1650) (1: 2863 MB free, model needs 4511 MB)
 /api/chat qwen3.5:4b: option 1 GPU 0 (Tesla T4) became free, moving there from option 2 after 202 tokens
 ```
+
+## Does Ollama send data anywhere?
+
+The router shares Ollama's network, so it can see every connection Ollama
+opens. Once a second it notes each open connection to an address **outside**
+your LAN, Docker and VPN ranges, and which program holds it.
+
+```sh
+curl http://SERVER:11434/router/net                            # everything since the start
+curl 'http://SERVER:11434/router/net?since=2026-12-14T03:00:00Z'  # only from that time on
+```
+
+```json
+{"watching":true,"since":"…","samples":812,"outside":[
+  {"remote":"104.18.32.47:443","program":"ollama","firstSeen":"…","lastSeen":"…"}]}
+```
+
+An empty `outside` list means nothing left the machine. A model download
+(`ollama pull`) shows up here too, because it talks to the Ollama registry.
+HiveMind's Model test reads this while it tests each model and shows the
+result in its **Sends data** column. It only watches; nothing is blocked.
 
 ## Build it yourself
 

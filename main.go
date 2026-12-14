@@ -479,6 +479,7 @@ func main() {
 		log.Printf("option %d: %s", r.n, r.name)
 	}
 	go monitor()
+	startNetWatch()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
@@ -502,6 +503,8 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		routed(w, r)
 	case "/api/ps":
 		mergePS(w)
+	case "/router/net":
+		serveNet(w, r)
 	default:
 		switch r.URL.Path {
 		case "/api/pull", "/api/create", "/api/delete", "/api/copy":
