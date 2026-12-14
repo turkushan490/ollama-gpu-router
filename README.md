@@ -7,6 +7,18 @@ This image is the official Ollama image with a small router built in. You pull
 it instead of `ollama/ollama`; you do not install Ollama separately. Apps keep
 talking to Ollama on the normal port `11434` and do not notice the router.
 
+![Example of the routing](docs/example.svg)
+
+What happens in this example:
+
+- **A** runs on GPU 0, the first option, because it is free.
+- **B** arrives while A is still being written. GPU 1 has room for the model,
+  so B runs there **at the same time** instead of waiting.
+- Another program (a video encode) takes GPU 0. **C** starts on GPU 1.
+- GPU 0 has been free for 15 seconds again: C **moves mid-answer** to GPU 0
+  and continues there. The app sees one answer.
+- **D** uses a model that no free GPU has room for, so it runs on the CPU.
+
 ## What it does
 
 You give a list of **routes** (options) in order of preference: GPUs and,
