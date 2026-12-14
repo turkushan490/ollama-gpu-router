@@ -502,10 +502,16 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		routed(w, r)
 	case "/api/ps":
 		mergePS(w)
+	case "/router/net":
+		netStatus(w)
 	default:
 		switch r.URL.Path {
 		case "/api/pull", "/api/create", "/api/delete", "/api/copy":
 			defer invalidateSizes()
+		}
+		if r.URL.Path == "/api/pull" {
+			pulls.Add(1)
+			defer pulls.Add(-1)
 		}
 		routes[0].proxy.ServeHTTP(w, r)
 	}
