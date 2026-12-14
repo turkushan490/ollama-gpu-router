@@ -60,6 +60,7 @@ var (
 	stableSec = flag.Int("stable", envInt("ROUTER_STABLE_SECONDS", 15), "seconds a GPU must stay free before it is used (env ROUTER_STABLE_SECONDS)")
 	busyPct   = flag.Int("busy", envInt("ROUTER_BUSY_PERCENT", 20), "load (%) of other programs that makes a GPU busy (env ROUTER_BUSY_PERCENT)")
 	minFit    = flag.Float64("min-fit", envFloat("ROUTER_MIN_FIT", 0.5), "share of a model a GPU must hold to run it partly on the CPU (env ROUTER_MIN_FIT)")
+	spread    = flag.Bool("spread", env("ROUTER_SPREAD", "true") != "false", "run parallel requests on different GPUs when they fit (env ROUTER_SPREAD)")
 	marginMB  = flag.Int("margin-mb", envInt("ROUTER_MARGIN_MB", 1024), "VRAM needed on top of the model file (env ROUTER_MARGIN_MB)")
 )
 
@@ -393,15 +394,31 @@ func choose(model string) (*route, string) {
 	}
 	need := needMB(model)
 	var why []string
+	// With spreading on, a GPU that is already answering another request is
+	// only used when no other GPU has room for the whole model, so two
+	// requests run side by side on two GPUs.
+	var shared *route
 	for _, r := range routes {
 		if r.cpu {
 			continue
 		}
 		ok, w := r.fits(need, true)
 		if ok {
-			return r, "free"
+			if !*spread || r.inflight.Load() == 0 {
+				if shared != nil {
+					return r, fmt.Sprintf("free; option %d is answering another request", shared.n)
+				}
+				return r, "free"
+			}
+			if shared == nil {
+				shared = r
+			}
+			continue
 		}
 		why = append(why, fmt.Sprintf("%d: %s", r.n, w))
+	}
+	if shared != nil {
+		return shared, "free, shared with a running request"
 	}
 	var part *route
 	partMB := 0
@@ -433,7 +450,7 @@ func better(cur *route, model string) *route {
 		if r == cur {
 			return nil
 		}
-		if r.cpu {
+		if r.cpu || (*spread && r.inflight.Load() > 0) {
 			continue
 		}
 		if ok, _ := r.fits(need, true); ok {

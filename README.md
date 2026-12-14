@@ -19,6 +19,12 @@ if you like, the CPU. For every request the router picks:
 3. if none: the **CPU** (when `cpu` is in the list);
 4. if there is no CPU route either: option 1.
 
+**Two tasks at once:** when option 1 is already answering a request, a second
+request goes to the next GPU that has room for the whole model, so both run
+side by side on different GPUs. If no other GPU has room for the whole model,
+the second request shares option 1 (still faster than half on the CPU).
+Turn this off with `ROUTER_SPREAD=false`.
+
 While an answer is being written on a lower option, the router keeps checking
 the options above it. As soon as one is free for 15 seconds, it **stops the
 answer, loads the model there and continues the same answer** where it stopped.
@@ -85,6 +91,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 | `OLLAMA_ROUTES` | routes in order: GPU numbers or UUIDs, and `cpu` | every GPU in `nvidia-smi` order, then `cpu` |
 | `ROUTER_STABLE_SECONDS` | how long a GPU must be free before it is used | `15` |
 | `ROUTER_BUSY_PERCENT` | load of other programs that makes a GPU busy | `20` |
+| `ROUTER_SPREAD` | run parallel requests on different GPUs | `true` |
 | `ROUTER_MIN_FIT` | share of a model a GPU must hold to run it partly on the CPU | `0.5` |
 | `ROUTER_MARGIN_MB` | memory needed on top of the model file (context) | `1024` |
 | `ROUTER_BASE_PORT` | first internal port (one per route, inside the container) | `11500` |
