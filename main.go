@@ -1,8 +1,11 @@
-// ollama-gpu-router: one public Ollama endpoint in front of two Ollama
-// instances, one per GPU. Requests use the fast GPU when it has been free for
-// a while, otherwise the fallback GPU (or the CPU for models too big for it).
-// A streamed answer that started on the fallback moves to the fast GPU as soon
-// as that one becomes free, and continues where it stopped.
+// ollama-gpu-router: one Ollama endpoint for a machine with several GPUs.
+//
+// It starts one "ollama serve" per route (one GPU each, or the CPU) and listens
+// on the normal Ollama port. Routes are tried in the order given: a request
+// uses the first GPU that has been free long enough with room for the model,
+// then a GPU that can hold part of it, then the CPU. A streamed answer moves
+// to a higher route as soon as one becomes free, and continues where it
+// stopped.
 package main
 
 import (
@@ -17,33 +20,52 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-var (
-	listen    = flag.String("listen", "0.0.0.0:11434", "public address")
-	fastURL   = flag.String("fast", "http://127.0.0.1:11435", "Ollama instance on the fast GPU")
-	slowURL   = flag.String("slow", "http://127.0.0.1:11436", "Ollama instance on the fallback GPU")
-	fastGPU   = flag.String("fast-gpu", "0", "nvidia-smi index or UUID of the fast GPU")
-	fastName  = flag.String("fast-name", "fast-gpu", "name of the fast GPU in logs")
-	slowName  = flag.String("slow-name", "slow-gpu", "name of the fallback GPU in logs")
-	stableSec = flag.Int("stable", 15, "seconds the fast GPU must stay free before it is used")
-	busyPct   = flag.Int("busy", 20, "load (%) of other programs on the fast GPU that counts as busy")
-	slowMaxGB = flag.Float64("slow-max-gb", 6, "models up to this size use the fallback GPU, bigger ones the CPU")
-	marginMB  = flag.Int("margin-mb", 1024, "VRAM needed on top of the model file size")
-)
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	if n, err := strconv.Atoi(os.Getenv(k)); err == nil {
+		return n
+	}
+	return def
+}
+
+func envFloat(k string, def float64) float64 {
+	if n, err := strconv.ParseFloat(os.Getenv(k), 64); err == nil {
+		return n
+	}
+	return def
+}
 
 var (
-	fastInflight atomic.Int64
-	httpc        = &http.Client{}
+	listen    = flag.String("listen", env("OLLAMA_HOST", "0.0.0.0:11434"), "public address (env OLLAMA_HOST)")
+	routesArg = flag.String("routes", os.Getenv("OLLAMA_ROUTES"), "routes in order, e.g. 0,1,cpu (env OLLAMA_ROUTES; default: every GPU, then cpu)")
+	ollamaBin = flag.String("ollama", env("ROUTER_OLLAMA_BIN", "/bin/ollama"), "ollama binary (env ROUTER_OLLAMA_BIN)")
+	basePort  = flag.Int("base-port", envInt("ROUTER_BASE_PORT", 11500), "first internal port (env ROUTER_BASE_PORT)")
+	stableSec = flag.Int("stable", envInt("ROUTER_STABLE_SECONDS", 15), "seconds a GPU must stay free before it is used (env ROUTER_STABLE_SECONDS)")
+	busyPct   = flag.Int("busy", envInt("ROUTER_BUSY_PERCENT", 20), "load (%) of other programs that makes a GPU busy (env ROUTER_BUSY_PERCENT)")
+	minFit    = flag.Float64("min-fit", envFloat("ROUTER_MIN_FIT", 0.5), "share of a model a GPU must hold to run it partly on the CPU (env ROUTER_MIN_FIT)")
+	marginMB  = flag.Int("margin-mb", envInt("ROUTER_MARGIN_MB", 1024), "VRAM needed on top of the model file (env ROUTER_MARGIN_MB)")
 )
 
-// ---------- fast GPU monitor ----------
+var httpc = &http.Client{}
+
+// ---------- routes ----------
 
 type sample struct {
 	t      time.Time
@@ -52,90 +74,257 @@ type sample struct {
 	why    string
 }
 
-type monitor struct {
-	mu   sync.Mutex
-	hist []sample
+type route struct {
+	n        int // option number, 1-based
+	name     string
+	uuid     string
+	cpu      bool
+	base     string
+	proxy    *httputil.ReverseProxy
+	inflight atomic.Int64
+	mu       sync.Mutex
+	hist     []sample
 }
 
-var mon = &monitor{}
+var routes []*route
 
-func (m *monitor) run() {
+type gpu struct {
+	index, uuid, name string
+}
+
+func listGPUs() []gpu {
+	out, err := exec.Command("nvidia-smi", "--query-gpu=index,uuid,name", "--format=csv,noheader").Output()
+	if err != nil {
+		return nil
+	}
+	var gs []gpu
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.SplitN(l, ",", 3)
+		if len(f) == 3 {
+			gs = append(gs, gpu{strings.TrimSpace(f[0]), strings.TrimSpace(f[1]), strings.TrimSpace(f[2])})
+		}
+	}
+	return gs
+}
+
+func setupRoutes() {
+	gs := listGPUs()
+	spec := strings.TrimSpace(*routesArg)
+	if spec == "" {
+		var ids []string
+		for _, g := range gs {
+			ids = append(ids, g.index)
+		}
+		spec = strings.Join(append(ids, "cpu"), ",")
+	}
+	seen := map[string]bool{}
+	for _, id := range strings.Split(spec, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		r := &route{}
+		if strings.EqualFold(id, "cpu") {
+			r.cpu, r.name = true, "CPU"
+		} else {
+			for _, g := range gs {
+				if g.index == id || strings.EqualFold(g.uuid, id) {
+					r.uuid, r.name = g.uuid, fmt.Sprintf("GPU %s (%s)", g.index, g.name)
+				}
+			}
+			if r.uuid == "" {
+				log.Printf("route %q: no such GPU (see nvidia-smi -L), skipped", id)
+				continue
+			}
+		}
+		key := r.uuid
+		if r.cpu {
+			key = "cpu"
+		}
+		if seen[key] {
+			log.Printf("route %q: listed twice, skipped", id)
+			continue
+		}
+		seen[key] = true
+		r.n = len(routes) + 1
+		port := *basePort + len(routes)
+		r.base = fmt.Sprintf("http://127.0.0.1:%d", port)
+		u, _ := url.Parse(r.base)
+		r.proxy = httputil.NewSingleHostReverseProxy(u)
+		r.proxy.FlushInterval = -1
+		routes = append(routes, r)
+	}
+	if len(routes) == 0 {
+		log.Printf("no usable route, using the CPU")
+		*routesArg = "cpu"
+		setupRoutes()
+	}
+}
+
+// ---------- ollama instances ----------
+
+var (
+	childMu  sync.Mutex
+	children = map[*route]*exec.Cmd{}
+	stopping atomic.Bool
+)
+
+func runInstance(r *route, port int) {
+	for !stopping.Load() {
+		cmd := exec.Command(*ollamaBin, "serve")
+		dev := r.uuid
+		if r.cpu {
+			dev = "-1"
+		}
+		cmd.Env = append(os.Environ(), fmt.Sprintf("OLLAMA_HOST=127.0.0.1:%d", port), "CUDA_VISIBLE_DEVICES="+dev)
+		pr, pw := io.Pipe()
+		cmd.Stdout, cmd.Stderr = pw, pw
+		go func() {
+			sc := bufio.NewScanner(pr)
+			sc.Buffer(make([]byte, 1<<20), 1<<20)
+			for sc.Scan() {
+				fmt.Printf("[route %d %s] %s\n", r.n, r.name, sc.Text())
+			}
+		}()
+		if err := cmd.Start(); err != nil {
+			log.Printf("route %d: cannot start ollama: %v", r.n, err)
+		} else {
+			childMu.Lock()
+			children[r] = cmd
+			childMu.Unlock()
+			cmd.Wait()
+		}
+		pw.Close()
+		if !stopping.Load() {
+			log.Printf("route %d: ollama stopped, restarting in 2 s", r.n)
+			time.Sleep(2 * time.Second)
+		}
+	}
+}
+
+func stopChildren() {
+	stopping.Store(true)
+	childMu.Lock()
+	defer childMu.Unlock()
+	for _, c := range children {
+		if c.Process != nil {
+			c.Process.Signal(syscall.SIGTERM)
+		}
+	}
+}
+
+// ---------- GPU monitor ----------
+
+func monitor() {
 	for {
-		m.add(m.poll())
+		out, err := exec.Command("nvidia-smi",
+			"--query-gpu=uuid,memory.total,memory.used,utilization.gpu,utilization.encoder,utilization.decoder",
+			"--format=csv,noheader,nounits").Output()
+		now := time.Now()
+		stats := map[string][]int{}
+		if err == nil {
+			for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				f := strings.Split(l, ",")
+				if len(f) < 6 {
+					continue
+				}
+				v := make([]int, 5)
+				for i := range v {
+					v[i], _ = strconv.Atoi(strings.TrimSpace(f[i+1]))
+				}
+				stats[strings.TrimSpace(f[0])] = v
+			}
+		}
+		for _, r := range routes {
+			if r.cpu {
+				continue
+			}
+			v, ok := stats[r.uuid]
+			s := sample{t: now}
+			if !ok {
+				s.busy, s.why = true, "nvidia-smi gave no data"
+			} else {
+				foreign := v[1] - ourVRAM(r)
+				if foreign < 0 {
+					foreign = 0
+				}
+				s.freeMB = v[0] - foreign
+				switch {
+				case v[3] > *busyPct || v[4] > *busyPct:
+					s.busy, s.why = true, fmt.Sprintf("video engine busy (enc %d%%, dec %d%%)", v[3], v[4])
+				case r.inflight.Load() == 0 && v[2] > *busyPct:
+					s.busy, s.why = true, fmt.Sprintf("other program at %d%%", v[2])
+				}
+			}
+			r.add(s)
+		}
 		time.Sleep(time.Second)
 	}
 }
 
-func (m *monitor) poll() sample {
-	now := time.Now()
-	out, err := exec.Command("nvidia-smi", "-i", *fastGPU,
-		"--query-gpu=memory.total,memory.used,utilization.gpu,utilization.encoder,utilization.decoder",
-		"--format=csv,noheader,nounits").Output()
-	if err != nil {
-		return sample{now, 0, true, "nvidia-smi failed"}
-	}
-	f := strings.Split(strings.TrimSpace(string(out)), ",")
-	v := make([]int, 5)
-	for i := 0; i < 5 && i < len(f); i++ {
-		v[i], _ = strconv.Atoi(strings.TrimSpace(f[i]))
-	}
-	ours := ourVRAM(*fastURL)
-	foreign := v[1] - ours
-	if foreign < 0 {
-		foreign = 0
-	}
-	s := sample{t: now, freeMB: v[0] - foreign}
-	switch {
-	case v[3] > *busyPct || v[4] > *busyPct:
-		s.busy, s.why = true, fmt.Sprintf("video engine busy (enc %d%%, dec %d%%)", v[3], v[4])
-	case fastInflight.Load() == 0 && v[2] > *busyPct:
-		s.busy, s.why = true, fmt.Sprintf("other program at %d%%", v[2])
-	}
-	return s
-}
-
-func (m *monitor) add(s sample) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.hist = append(m.hist, s)
+func (r *route) add(s sample) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hist = append(r.hist, s)
 	keep := time.Now().Add(-time.Duration(*stableSec+5) * time.Second)
 	i := 0
-	for i < len(m.hist)-1 && m.hist[i].t.Before(keep) {
+	for i < len(r.hist)-1 && r.hist[i].t.Before(keep) {
 		i++
 	}
-	m.hist = m.hist[i:]
+	r.hist = r.hist[i:]
 }
 
-// usable reports whether the fast GPU has been free, with needMB of VRAM,
-// for the whole stable window.
-func (m *monitor) usable(needMB int) (bool, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
-	if len(m.hist) == 0 || m.hist[0].t.After(cut) {
+// fits reports whether the route has been free, with room for needMB (full)
+// or for the min-fit share of it (partial), for the whole stable window.
+func (r *route) fits(needMB int, full bool) (bool, string) {
+	if r.cpu {
+		return true, ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.hist) < 2 {
 		return false, "still measuring"
 	}
-	for _, s := range m.hist {
+	limit := needMB
+	if !full {
+		limit = int(float64(needMB) * *minFit)
+	}
+	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
+	for _, s := range r.hist {
 		if s.t.Before(cut) {
 			continue
 		}
 		if s.busy {
 			return false, s.why
 		}
-		if s.freeMB < needMB {
+		if s.freeMB < limit {
 			return false, fmt.Sprintf("%d MB free, model needs %d MB", s.freeMB, needMB)
 		}
 	}
 	return true, ""
 }
 
-func ourVRAM(base string) int {
+// minFree is the lowest free VRAM of the route within the stable window.
+func (r *route) minFree() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
+	low := -1
+	for _, s := range r.hist {
+		if !s.t.Before(cut) && (low < 0 || s.freeMB < low) {
+			low = s.freeMB
+		}
+	}
+	return low
+}
+
+func ourVRAM(r *route) int {
 	var ps struct {
 		Models []struct {
 			SizeVRAM int64 `json:"size_vram"`
 		} `json:"models"`
 	}
-	if getJSON(base+"/api/ps", &ps) != nil {
+	if getJSON(r.base+"/api/ps", &ps) != nil {
 		return 0
 	}
 	var n int64
@@ -173,7 +362,7 @@ func modelMB(name string) int {
 			Size int64  `json:"size"`
 		} `json:"models"`
 	}
-	if getJSON(*fastURL+"/api/tags", &tags) == nil {
+	if getJSON(routes[0].base+"/api/tags", &tags) == nil {
 		sizes.mb = map[string]int{}
 		for _, m := range tags.Models {
 			sizes.mb[normName(m.Name)] = int(m.Size >> 20)
@@ -189,46 +378,102 @@ func invalidateSizes() {
 	sizes.Unlock()
 }
 
-// ---------- routing ----------
-
-type target struct {
-	name string
-	base string
-	fast bool
-	cpu  bool
-}
-
 func needMB(model string) int {
 	return modelMB(model)*11/10 + *marginMB
 }
 
-func choose(model string) (target, string) {
-	size := modelMB(model)
-	ok, why := mon.usable(needMB(model))
-	if ok || size == 0 {
-		return target{*fastName, *fastURL, true, false}, "free"
+// ---------- choosing a route ----------
+
+// choose picks the route for a model: the first route with room for all of
+// it, else the GPU that can hold the biggest part of it, else the CPU, else
+// route 1.
+func choose(model string) (*route, string) {
+	if modelMB(model) == 0 {
+		return routes[0], "unknown model size"
 	}
-	if float64(size) <= *slowMaxGB*1024 {
-		return target{*slowName, *slowURL, false, false}, why
+	need := needMB(model)
+	var why []string
+	for _, r := range routes {
+		if r.cpu {
+			continue
+		}
+		ok, w := r.fits(need, true)
+		if ok {
+			return r, "free"
+		}
+		why = append(why, fmt.Sprintf("%d: %s", r.n, w))
 	}
-	return target{"CPU", *slowURL, false, true}, why + ", too big for " + *slowName
+	var part *route
+	partMB := 0
+	for _, r := range routes {
+		if r.cpu {
+			continue
+		}
+		if ok, _ := r.fits(need, false); ok {
+			if mb := r.minFree(); mb > partMB {
+				part, partMB = r, mb
+			}
+		}
+	}
+	if part != nil {
+		return part, "holds the biggest part of the model; " + strings.Join(why, "; ")
+	}
+	for _, r := range routes {
+		if r.cpu {
+			return r, strings.Join(why, "; ")
+		}
+	}
+	return routes[0], "every route busy; " + strings.Join(why, "; ")
 }
 
-func proxyTo(base string) *httputil.ReverseProxy {
-	u, _ := url.Parse(base)
-	p := httputil.NewSingleHostReverseProxy(u)
-	p.FlushInterval = -1
-	return p
+// better returns a higher route than cur that now has room for all of the model.
+func better(cur *route, model string) *route {
+	need := needMB(model)
+	for _, r := range routes {
+		if r == cur {
+			return nil
+		}
+		if r.cpu {
+			continue
+		}
+		if ok, _ := r.fits(need, true); ok {
+			return r
+		}
+	}
+	return nil
 }
 
-var fastProxy, slowProxy *httputil.ReverseProxy
+func cpuRoute() *route {
+	for _, r := range routes {
+		if r.cpu {
+			return r
+		}
+	}
+	return nil
+}
+
+// ---------- main ----------
 
 func main() {
 	flag.Parse()
-	fastProxy, slowProxy = proxyTo(*fastURL), proxyTo(*slowURL)
-	go mon.run()
+	setupRoutes()
+	for i, r := range routes {
+		go runInstance(r, *basePort+i)
+		log.Printf("option %d: %s", r.n, r.name)
+	}
+	go monitor()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		stopChildren()
+		time.Sleep(3 * time.Second)
+		os.Exit(0)
+	}()
+
 	http.HandleFunc("/", handle)
-	log.Printf("router on %s: %s=%s, %s=%s, fast GPU %s", *listen, *fastName, *fastURL, *slowName, *slowURL, *fastGPU)
+	log.Printf("ollama-gpu-router listening on %s", *listen)
 	log.Fatal(http.ListenAndServe(*listen, nil))
 }
 
@@ -245,11 +490,11 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		case "/api/pull", "/api/create", "/api/delete", "/api/copy":
 			defer invalidateSizes()
 		}
-		fastProxy.ServeHTTP(w, r)
+		routes[0].proxy.ServeHTTP(w, r)
 	}
 }
 
-// routed sends a whole request to one instance, chosen at the start.
+// routed sends a whole request to one route, chosen at the start.
 func routed(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -260,40 +505,29 @@ func routed(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &req)
 	model, _ := req["model"].(string)
 	t, why := choose(model)
-	if t.cpu && strings.HasPrefix(r.URL.Path, "/api/") {
-		setOpt(req, "num_gpu", 0)
-		body, _ = json.Marshal(req)
-	}
-	log.Printf("%s %s -> %s (%s)", r.URL.Path, model, t.name, why)
+	log.Printf("%s %s -> option %d %s (%s)", r.URL.Path, model, t.n, t.name, why)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	if t.fast {
-		fastInflight.Add(1)
-		defer fastInflight.Add(-1)
-		fastProxy.ServeHTTP(w, r)
-	} else {
-		slowProxy.ServeHTTP(w, r)
-	}
+	t.inflight.Add(1)
+	defer t.inflight.Add(-1)
+	t.proxy.ServeHTTP(w, r)
 }
 
 func mergePS(w http.ResponseWriter) {
-	var all []any
-	for _, b := range []string{*fastURL, *slowURL} {
+	all := []any{}
+	for _, rt := range routes {
 		var ps struct {
 			Models []any `json:"models"`
 		}
-		if getJSON(b+"/api/ps", &ps) == nil {
+		if getJSON(rt.base+"/api/ps", &ps) == nil {
 			all = append(all, ps.Models...)
 		}
-	}
-	if all == nil {
-		all = []any{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"models": all})
 }
 
-// ---------- /api/chat and /api/generate with mid-answer switching ----------
+// ---------- /api/chat and /api/generate, with moving mid-answer ----------
 
 type acc struct {
 	content, thinking strings.Builder
@@ -343,64 +577,68 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	prompt, _ := req["prompt"].(string)
 	empty := (isChat && len(msgs) == 0) || (!isChat && prompt == "")
 
-	// Unload requests go to both instances, so the model leaves every GPU.
+	// Unload requests go to every route, so the model leaves every GPU.
 	if empty && isZero(req["keep_alive"]) {
-		post(context.Background(), *slowURL+r.URL.Path, body)
+		for _, rt := range routes[1:] {
+			post(context.Background(), rt.base+r.URL.Path, body)
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		fastProxy.ServeHTTP(w, r)
+		routes[0].proxy.ServeHTTP(w, r)
 		return
 	}
 
-	// The client asked for CPU only (num_gpu 0): respect that, never move it.
+	// A client asking for CPU only (num_gpu 0) stays where it asked.
 	clientCPU := false
 	if o, ok := req["options"].(map[string]any); ok {
 		if n, ok := o["num_gpu"].(float64); ok && n == 0 {
 			clientCPU = true
 		}
 	}
-	var t target
+	var t *route
 	var why string
-	if clientCPU {
-		t, why = target{"CPU", *slowURL, false, true}, "client asked for CPU"
+	if c := cpuRoute(); clientCPU && c != nil {
+		t, why = c, "client asked for CPU"
+	} else if clientCPU {
+		t, why = routes[0], "client asked for CPU"
 	} else {
 		t, why = choose(model)
 	}
-	log.Printf("%s %s -> %s (%s)", r.URL.Path, model, t.name, why)
+	log.Printf("%s %s -> option %d %s (%s)", r.URL.Path, model, t.n, t.name, why)
 	clientStream := req["stream"] != false
 
 	up := clone(req)
 	up["stream"] = true
-	if t.cpu {
-		setOpt(up, "num_gpu", 0)
-	}
-	// Tool requests may move too, as long as no tool call was written yet.
-	canSwitch := !t.fast && !clientCPU && !empty && !set(req["format"]) &&
+	// Requests that may move later. Tool requests may move until a tool call
+	// was written; constrained or raw requests stay where they start.
+	canMove := t != routes[0] && !clientCPU && !empty && !set(req["format"]) &&
 		!set(req["raw"]) && !set(req["suffix"]) && !set(req["context"]) && !set(req["template"])
-	if !t.fast && !clientCPU && !canSwitch {
-		log.Printf("%s %s: this answer stays on %s (format/raw/suffix/context/template set)", r.URL.Path, model, t.name)
-	}
 
 	ctx1, cancel1 := context.WithCancel(r.Context())
 	defer cancel1()
-	if t.fast {
-		fastInflight.Add(1)
-		defer fastInflight.Add(-1)
-	}
+	t.inflight.Add(1)
 	resp, err := postJSON(ctx1, t.base+r.URL.Path, up)
 	if err != nil {
+		t.inflight.Add(-1)
 		http.Error(w, `{"error":"backend unavailable"}`, 502)
 		return
 	}
 	if resp.StatusCode != 200 {
+		t.inflight.Add(-1)
 		copyResp(w, resp)
 		return
 	}
 
 	out := newWriter(w, clientStream)
 	a := &acc{}
-	need := needMB(model)
 	lastCheck := time.Now()
-	lastWhy := why
+	var moving *route // a better route was found; move at the next word break
+	movingSince := time.Time{}
+	move := func(to *route) {
+		cancel1()
+		resp.Body.Close()
+		t.inflight.Add(-1)
+		moveTo(to, t, r, isChat, req, a, out)
+	}
 	rd := bufio.NewReaderSize(resp.Body, 1<<16)
 	for {
 		line, err := rd.ReadBytes('\n')
@@ -408,6 +646,21 @@ func generate(w http.ResponseWriter, r *http.Request) {
 			var c map[string]any
 			if json.Unmarshal(line, &c) != nil {
 				break
+			}
+			// Cut between two words: before a piece that starts with a space or
+			// newline, or after one that ended with it. The piece that starts the
+			// next word is not sent; the new route writes it. Waits at most 3 s.
+			if msg, _ := c["message"].(map[string]any); msg != nil && msg["tool_calls"] != nil {
+				moving = nil // a tool call started: stay here
+			}
+			if moving != nil && c["done"] != true {
+				piece := pieceOf(c, isChat)
+				s := a.content.String()
+				if piece == "" || strings.TrimLeft(piece, " \n\t") != piece ||
+					strings.TrimRight(s, " \n\t") != s || time.Since(movingSince) > 3*time.Second {
+					move(moving)
+					return
+				}
 			}
 			if isChat {
 				a.addChat(c)
@@ -417,26 +670,19 @@ func generate(w http.ResponseWriter, r *http.Request) {
 			a.last = c
 			out.line(line)
 			if c["done"] == true || c["error"] != nil {
-				out.finish(a, isChat)
-				resp.Body.Close()
-				return
+				break
 			}
-			if canSwitch && len(a.toolCalls) == 0 && time.Since(lastCheck) >= time.Second {
+			// Move before anything was written, or once the visible answer has
+			// started (not in the middle of the thinking part or a tool call).
+			if moving == nil && canMove && len(a.toolCalls) == 0 && time.Since(lastCheck) >= time.Second &&
+				(a.tokens == 0 || a.content.Len() > 0) {
 				lastCheck = time.Now()
-				// Switch before anything was written, or once the visible answer has
-				// started (not in the middle of the thinking part).
-				if a.tokens == 0 || a.content.Len() > 0 {
-					ok, why := mon.usable(need)
-					if !ok && why != lastWhy {
-						log.Printf("%s %s: staying on %s (%s)", r.URL.Path, model, t.name, why)
-						lastWhy = why
-					}
-					if ok {
-						cancel1()
-						resp.Body.Close()
-						continueOnFast(r, isChat, req, a, out, t)
+				if to := better(t, model); to != nil {
+					if a.tokens == 0 {
+						move(to)
 						return
 					}
+					moving, movingSince = to, time.Now()
 				}
 			}
 		}
@@ -445,27 +691,25 @@ func generate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp.Body.Close()
+	t.inflight.Add(-1)
 	out.finish(a, isChat)
 }
 
-func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, out *writer, from target) {
+// moveTo continues an answer on route "to" after stopping it on "from".
+func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a *acc, out *writer) {
 	model, _ := req["model"].(string)
-	go post(context.Background(), *slowURL+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
-	fastInflight.Add(1)
-	defer fastInflight.Add(-1)
+	go post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
+	to.inflight.Add(1)
+	defer to.inflight.Add(-1)
 
-	var path string
-	var up map[string]any
-	convert := false
-	prev := a.tokens
-	if a.tokens == 0 {
-		path, up = r.URL.Path, clone(req)
-	} else {
-		path, up = "/api/chat", clone(req)
+	path, up, convert, prev := r.URL.Path, clone(req), false, a.tokens
+	if a.tokens > 0 {
+		// Same conversation plus the answer so far, which the model continues.
+		path = "/api/chat"
 		var msgs []any
 		if isChat {
-			msgs, _ = req["messages"].([]any)
-			msgs = append([]any{}, msgs...)
+			m, _ := req["messages"].([]any)
+			msgs = append([]any{}, m...)
 		} else {
 			convert = true
 			if s, _ := req["system"].(string); s != "" {
@@ -491,17 +735,15 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 		}
 	}
 	up["stream"] = true
-	if o, ok := up["options"].(map[string]any); ok && from.cpu {
-		delete(o, "num_gpu")
-	}
-	log.Printf("%s %s: %s became free, moving to it after %d tokens", path, model, *fastName, a.tokens)
+	log.Printf("%s %s: option %d %s became free, moving there from option %d after %d tokens",
+		r.URL.Path, model, to.n, to.name, from.n, a.tokens)
 
-	resp, err := postJSON(r.Context(), *fastURL+path, up)
+	resp, err := postJSON(r.Context(), to.base+path, up)
 	if err != nil || resp.StatusCode != 200 {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		log.Printf("switch to %s failed: %v", *fastName, err)
+		log.Printf("moving to option %d failed: %v", to.n, err)
 		out.finish(a, isChat)
 		return
 	}
@@ -525,7 +767,7 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 				a.addGen(c)
 			}
 			if c["done"] == true && prev > 0 {
-				// Count the tokens written before the switch as well.
+				// Count the tokens written before the move as well.
 				n, _ := c["eval_count"].(float64)
 				c["eval_count"] = int(n) + prev
 				line = withField(line, "eval_count", int(n)+prev)
@@ -543,14 +785,15 @@ func continueOnFast(r *http.Request, isChat bool, req map[string]any, a *acc, ou
 	out.finish(a, isChat)
 }
 
-// withField sets one top-level field of a JSON line, keeping other bytes as they are.
-func withField(line []byte, k string, v any) []byte {
-	var m map[string]json.RawMessage
-	if json.Unmarshal(line, &m) != nil {
-		return line
+// pieceOf returns the visible text of one stream line.
+func pieceOf(c map[string]any, isChat bool) string {
+	if isChat {
+		msg, _ := c["message"].(map[string]any)
+		s, _ := msg["content"].(string)
+		return s
 	}
-	m[k] = mustJSON(v)
-	return append(mustJSON(m), '\n')
+	s, _ := c["response"].(string)
+	return s
 }
 
 // chatLineToGen turns one /api/chat stream line into an /api/generate line.
@@ -576,6 +819,16 @@ func chatLineToGen(line []byte) []byte {
 		}
 	}
 	return append(mustJSON(g), '\n')
+}
+
+// withField sets one top-level field of a JSON line, keeping other bytes as they are.
+func withField(line []byte, k string, v any) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(line, &m) != nil {
+		return line
+	}
+	m[k] = mustJSON(v)
+	return append(mustJSON(m), '\n')
 }
 
 // writer streams NDJSON lines to the client, or, for non-streaming clients,
@@ -653,15 +906,6 @@ func clone(m map[string]any) map[string]any {
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
-}
-
-func setOpt(req map[string]any, k string, v any) {
-	o, ok := req["options"].(map[string]any)
-	if !ok {
-		o = map[string]any{}
-		req["options"] = o
-	}
-	o[k] = v
 }
 
 // set reports whether a request field is present with a meaningful value.
