@@ -305,6 +305,27 @@ func (r *route) fits(needMB int, full bool) (bool, string) {
 	return true, ""
 }
 
+// fitsMem is fits without the "busy" rule: the whole model fits in memory even
+// though another program (a video encoder, say) uses the GPU. Such a GPU is still
+// far faster than the CPU, so it is the last choice before the CPU.
+func (r *route) fitsMem(needMB int) bool {
+	if r.cpu {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.hist) < 2 {
+		return false
+	}
+	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
+	for _, s := range r.hist {
+		if !s.t.Before(cut) && s.freeMB < needMB {
+			return false
+		}
+	}
+	return true
+}
+
 // minFree is the lowest free VRAM of the route within the stable window.
 func (r *route) minFree() int {
 	r.mu.Lock()
@@ -420,6 +441,12 @@ func choose(model string) (*route, string) {
 	if shared != nil {
 		return shared, "free, shared with a running request"
 	}
+	// Busy with another program but the whole model fits: still far faster than the CPU.
+	for _, r := range routes {
+		if !r.cpu && r.fitsMem(need) {
+			return r, fmt.Sprintf("fits, shared with another program (%s)", strings.Join(why, "; "))
+		}
+	}
 	var part *route
 	partMB := 0
 	for _, r := range routes {
@@ -454,6 +481,10 @@ func better(cur *route, model string) *route {
 			continue
 		}
 		if ok, _ := r.fits(need, true); ok {
+			return r
+		}
+		// From the CPU, a GPU that another program uses is still much faster.
+		if cur.cpu && r.fitsMem(need) {
 			return r
 		}
 	}
@@ -718,10 +749,18 @@ func generate(w http.ResponseWriter, r *http.Request) {
 			}
 			// Move before anything was written, or once the visible answer has
 			// started (not in the middle of the thinking part or a tool call).
+			// From the CPU also while it is still thinking: the GPU starts the thinking
+			// over (it is many times faster), nothing visible was written yet.
+			cpuThinking := t.cpu && a.content.Len() == 0 && a.thinking.Len() > 0
 			if moving == nil && canMove && len(a.toolCalls) == 0 && time.Since(lastCheck) >= time.Second &&
-				(a.tokens == 0 || a.content.Len() > 0) {
+				(a.tokens == 0 || a.content.Len() > 0 || cpuThinking) {
 				lastCheck = time.Now()
 				if to := better(t, model); to != nil {
+					if cpuThinking {
+						log.Printf("%s %s: thinking on the CPU, starting it over on option %d %s", r.URL.Path, model, to.n, to.name)
+						a.thinking.Reset()
+						a.tokens = 0
+					}
 					if a.tokens == 0 {
 						move(to)
 						return
