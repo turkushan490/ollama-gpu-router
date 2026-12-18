@@ -103,6 +103,9 @@ func moveOneIdle(failed map[string]time.Time) {
 					continue
 				}
 			}
+			if pinnedLately(name) {
+				continue
+			}
 			if t, ok := failed[name+"@"+from.base]; ok && time.Since(t) < 10*time.Minute {
 				continue
 			}

@@ -130,6 +130,12 @@ All normal Ollama variables (`OLLAMA_KEEP_ALIVE`, `OLLAMA_FLASH_ATTENTION`,
   requests with `format`, `raw`, `suffix`, `context` or `template`. After a move
   `eval_count` counts the tokens of both parts.
 - Requests with `options.num_gpu: 0` stay on the CPU route.
+- A request can pick its route with the header `X-Ollama-Route`: a GPU UUID,
+  an option number (`2`), `gpu <nvidia-smi index>` or `cpu` (`auto` or no
+  header = the router picks). It then runs there only and is not moved, and the
+  idle mover leaves that model alone for 30 minutes. A name that matches no
+  route gives a 400. Handy for benchmarks that compare GPUs; `GET
+  /router/status` lists the routes with their UUIDs.
 - The OpenAI endpoints (`/v1/...`) and embeddings pick a route at the start.
 - `/api/ps` lists the loaded models of every route. Pull, delete and the other
   endpoints go to option 1.

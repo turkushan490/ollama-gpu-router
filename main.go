@@ -531,6 +531,15 @@ func routed(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &req)
 	model, _ := req["model"].(string)
 	t, why := choose(model)
+	pin, pinErr := pinnedRoute(r)
+	if pinErr != "" {
+		http.Error(w, `{"error":"`+pinErr+`"}`, 400)
+		return
+	}
+	if pin != nil {
+		t, why = pin, "pinned by the client ("+pinHeader+")"
+		notePin(model)
+	}
 	log.Printf("%s %s -> option %d %s (%s)", r.URL.Path, model, t.n, t.name, why)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
@@ -622,7 +631,15 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	}
 	var t *route
 	var why string
-	if c := cpuRoute(); clientCPU && c != nil {
+	pin, pinErr := pinnedRoute(r)
+	if pinErr != "" {
+		http.Error(w, `{"error":"`+pinErr+`"}`, 400)
+		return
+	}
+	if pin != nil {
+		t, why = pin, "pinned by the client ("+pinHeader+")"
+		notePin(model)
+	} else if c := cpuRoute(); clientCPU && c != nil {
 		t, why = c, "client asked for CPU"
 		cpuAsked.Store(normName(model), true)
 	} else if clientCPU {
@@ -637,7 +654,7 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	up["stream"] = true
 	// Requests that may move later. Tool requests may move until a tool call
 	// was written; constrained or raw requests stay where they start.
-	canMove := t != routes[0] && !clientCPU && !empty && !set(req["format"]) &&
+	canMove := t != routes[0] && pin == nil && !clientCPU && !empty && !set(req["format"]) &&
 		!set(req["raw"]) && !set(req["suffix"]) && !set(req["context"]) && !set(req["template"])
 
 	ctx1, cancel1 := context.WithCancel(r.Context())
