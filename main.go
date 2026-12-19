@@ -85,6 +85,28 @@ type route struct {
 	inflight atomic.Int64
 	mu       sync.Mutex
 	hist     []sample
+	own      ownMem
+}
+
+// ownMem remembers our own VRAM for a moment after a model unloads: Ollama stops
+// listing the model before the driver has freed its memory, and that memory must
+// not count as another program's (it would keep the GPU "full" for the whole
+// stable window, so a request sent again right away went to the CPU).
+type ownMem struct {
+	mb    int
+	until time.Time
+}
+
+const unloadGrace = 8 * time.Second
+
+// see returns the VRAM to count as ours, given what Ollama lists now.
+func (o *ownMem) see(mb int, now time.Time) int {
+	if mb >= o.mb || now.After(o.until) {
+		o.mb = mb
+		o.until = now.Add(unloadGrace)
+		return mb
+	}
+	return o.mb
 }
 
 var routes []*route
@@ -245,7 +267,7 @@ func monitor() {
 			if !ok {
 				s.busy, s.why = true, "nvidia-smi gave no data"
 			} else {
-				foreign := v[1] - ourVRAM(r)
+				foreign := v[1] - r.own.see(ourVRAM(r), now)
 				if foreign < 0 {
 					foreign = 0
 				}
@@ -447,19 +469,7 @@ func choose(model string) (*route, string) {
 			return r, fmt.Sprintf("fits, shared with another program (%s)", strings.Join(why, "; "))
 		}
 	}
-	var part *route
-	partMB := 0
-	for _, r := range routes {
-		if r.cpu {
-			continue
-		}
-		if ok, _ := r.fits(need, false); ok {
-			if mb := r.minFree(); mb > partMB {
-				part, partMB = r, mb
-			}
-		}
-	}
-	if part != nil {
+	if part := biggestPart(need, false); part != nil {
 		return part, "holds the biggest part of the model; " + strings.Join(why, "; ")
 	}
 	for _, r := range routes {
@@ -470,12 +480,32 @@ func choose(model string) (*route, string) {
 	return routes[0], "every route busy; " + strings.Join(why, "; ")
 }
 
-// better returns a higher route than cur that now has room for all of the model.
+// biggestPart returns the GPU that can hold the biggest part of a model no GPU has
+// full room for (at least the min-fit share). With idleOnly, GPUs that are answering
+// a request are left out.
+func biggestPart(need int, idleOnly bool) *route {
+	var part *route
+	partMB := 0
+	for _, r := range routes {
+		if r.cpu || (idleOnly && r.inflight.Load() > 0) {
+			continue
+		}
+		if ok, _ := r.fits(need, false); ok {
+			if mb := r.minFree(); mb > partMB {
+				part, partMB = r, mb
+			}
+		}
+	}
+	return part
+}
+
+// better returns a higher route than cur that now has room for all of the model, or,
+// from the CPU, a GPU that can hold a big part of it.
 func better(cur *route, model string) *route {
 	need := needMB(model)
 	for _, r := range routes {
 		if r == cur {
-			return nil
+			break
 		}
 		if r.cpu || (*spread && r.inflight.Load() > 0) {
 			continue
@@ -487,6 +517,10 @@ func better(cur *route, model string) *route {
 		if cur.cpu && r.fitsMem(need) {
 			return r
 		}
+	}
+	// A model too big for any GPU: most of it on a GPU still beats all of it on the CPU.
+	if cur.cpu {
+		return biggestPart(need, true)
 	}
 	return nil
 }
