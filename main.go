@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +87,7 @@ type route struct {
 	mu       sync.Mutex
 	hist     []sample
 	own      ownMem
+	parts    []*route // a route over several GPUs: the routes (or stand-ins) of its GPUs
 }
 
 // ownMem works out how much of a GPU's used memory is ours. What Ollama lists is
@@ -142,6 +144,123 @@ func listGPUs() []gpu {
 	return gs
 }
 
+// gpuRoute finds the route already set up for a GPU index or UUID.
+func gpuRoute(gs []gpu, id string) *route {
+	for _, g := range gs {
+		if g.index == id || strings.EqualFold(g.uuid, id) {
+			for _, r := range routes {
+				if r.uuid == g.uuid {
+					return r
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// joinParts fills in the options over several GPUs ("0+1") and drops those whose GPUs
+// are not options of their own.
+func joinParts(gs []gpu) {
+	keep := []*route{}
+	for _, r := range routes {
+		if !r.cpu && r.uuid == "" {
+			id, names := r.name, []string{}
+			for _, p := range strings.Split(id, "+") {
+				if g := gpuRoute(gs, strings.TrimSpace(p)); g != nil && !slices.Contains(r.parts, g) {
+					r.parts = append(r.parts, g)
+					names = append(names, g.name)
+				}
+			}
+			if len(names) < 2 || len(names) != strings.Count(id, "+")+1 {
+				log.Printf("route %q: every GPU in it must be an option of its own, skipped", id)
+				continue
+			}
+			r.name = strings.Join(names, " + ")
+		}
+		r.n = len(keep) + 1
+		keep = append(keep, r)
+	}
+	routes = keep
+}
+
+// devices is CUDA_VISIBLE_DEVICES for the route.
+func (r *route) devices() string {
+	if r.cpu {
+		return "-1"
+	}
+	if r.parts == nil {
+		return r.uuid
+	}
+	var ids []string
+	for _, p := range r.parts {
+		ids = append(ids, p.uuid)
+	}
+	return strings.Join(ids, ",")
+}
+
+// rivals are the other routes that use a GPU of this route.
+func (r *route) rivals() []*route {
+	var out []*route
+	for _, o := range routes {
+		if o == r {
+			continue
+		}
+		for _, p := range o.parts {
+			if p == r || slices.Contains(r.parts, p) {
+				out = append(out, o)
+				break
+			}
+		}
+		if slices.Contains(r.parts, o) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// rivalAnswers reports whether a request runs on another route with a GPU of this one.
+func (r *route) rivalAnswers() bool {
+	for _, o := range r.rivals() {
+		if o.inflight.Load() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// rivalLoaded reports whether another route has a model on a GPU of this one.
+func (r *route) rivalLoaded() bool {
+	for _, o := range r.rivals() {
+		if len(psOf(o)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// makeRoom unloads the idle models of the other routes on this route's GPUs. Each
+// route is an Ollama of its own and cannot unload another one's models.
+func (r *route) makeRoom() {
+	unloaded := false
+	for _, o := range r.rivals() {
+		if o.inflight.Load() > 0 {
+			continue
+		}
+		for _, m := range psOf(o) {
+			log.Printf("option %d %s: unloading %s from option %d", r.n, r.name, m.Name, o.n)
+			post(context.Background(), o.base+"/api/generate", mustJSON(map[string]any{"model": m.Name, "keep_alive": 0}))
+			unloaded = true
+		}
+	}
+	if !unloaded {
+		return
+	}
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && r.rivalLoaded(); {
+		time.Sleep(200 * time.Millisecond)
+	}
+	time.Sleep(time.Second) // the driver frees the memory just after Ollama lets go
+}
+
 func setupRoutes() {
 	gs := listGPUs()
 	spec := strings.TrimSpace(*routesArg)
@@ -161,6 +280,8 @@ func setupRoutes() {
 		r := &route{}
 		if strings.EqualFold(id, "cpu") {
 			r.cpu, r.name = true, "CPU"
+		} else if strings.Contains(id, "+") {
+			r.name = id // named once every GPU option is known, see joinParts
 		} else {
 			for _, g := range gs {
 				if g.index == id || strings.EqualFold(g.uuid, id) {
@@ -175,6 +296,8 @@ func setupRoutes() {
 		key := r.uuid
 		if r.cpu {
 			key = "cpu"
+		} else if r.uuid == "" {
+			key = strings.ToLower(id)
 		}
 		if seen[key] {
 			log.Printf("route %q: listed twice, skipped", id)
@@ -189,6 +312,7 @@ func setupRoutes() {
 		r.proxy.FlushInterval = -1
 		routes = append(routes, r)
 	}
+	joinParts(gs)
 	if len(routes) == 0 {
 		log.Printf("no usable route, using the CPU")
 		*routesArg = "cpu"
@@ -207,11 +331,7 @@ var (
 func runInstance(r *route, port int) {
 	for !stopping.Load() {
 		cmd := exec.Command(*ollamaBin, "serve")
-		dev := r.uuid
-		if r.cpu {
-			dev = "-1"
-		}
-		cmd.Env = append(os.Environ(), fmt.Sprintf("OLLAMA_HOST=127.0.0.1:%d", port), "CUDA_VISIBLE_DEVICES="+dev)
+		cmd.Env = append(os.Environ(), fmt.Sprintf("OLLAMA_HOST=127.0.0.1:%d", port), "CUDA_VISIBLE_DEVICES="+r.devices())
 		pr, pw := io.Pipe()
 		cmd.Stdout, cmd.Stderr = pw, pw
 		go func() {
@@ -271,7 +391,7 @@ func monitor() {
 			}
 		}
 		for _, r := range routes {
-			if r.cpu {
+			if r.cpu || r.parts != nil {
 				continue
 			}
 			v, ok := stats[r.uuid]
@@ -280,18 +400,43 @@ func monitor() {
 				s.busy, s.why = true, "nvidia-smi gave no data"
 			} else {
 				listed, sure, loaded := ourVRAM(r)
-				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, sure, loaded || r.inflight.Load() > 0, now))
+				running := r.inflight.Load() > 0 || r.rivalAnswers()
+				// A model over several GPUs: Ollama does not say how much of it is on this one.
+				if r.rivalLoaded() {
+					sure, loaded = false, true
+				}
+				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, sure, loaded || running, now))
 				switch {
 				case v[3] > *busyPct || v[4] > *busyPct:
 					s.busy, s.why = true, fmt.Sprintf("video engine busy (enc %d%%, dec %d%%)", v[3], v[4])
-				case r.inflight.Load() == 0 && v[2] > *busyPct:
+				case !running && v[2] > *busyPct:
 					s.busy, s.why = true, fmt.Sprintf("other program at %d%%", v[2])
 				}
 			}
 			r.add(s)
 		}
+		for _, r := range routes {
+			if r.parts != nil {
+				r.add(r.together(now))
+			}
+		}
 		time.Sleep(time.Second)
 	}
+}
+
+// together is the sample of a route over several GPUs: all their room, busy when one is.
+func (r *route) together(now time.Time) sample {
+	s := sample{t: now}
+	for _, p := range r.parts {
+		p.mu.Lock()
+		last := p.hist[len(p.hist)-1]
+		p.mu.Unlock()
+		s.freeMB += last.freeMB
+		if last.busy && !s.busy {
+			s.busy, s.why = true, last.why
+		}
+	}
+	return s
 }
 
 func (r *route) add(s sample) {
@@ -316,6 +461,9 @@ func (r *route) fits(needMB int, full bool) (bool, string) {
 	defer r.mu.Unlock()
 	if len(r.hist) < 2 {
 		return false, "still measuring"
+	}
+	if r.rivalAnswers() {
+		return false, "its GPU is answering a request of another option"
 	}
 	limit := needMB
 	if !full {
@@ -345,7 +493,7 @@ func (r *route) fitsMem(needMB int) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.hist) < 2 {
+	if len(r.hist) < 2 || r.rivalAnswers() {
 		return false
 	}
 	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
@@ -761,6 +909,7 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	ctx1, cancel1 := context.WithCancel(r.Context())
 	defer cancel1()
 	t.inflight.Add(1)
+	t.makeRoom()
 	resp, err := postJSON(ctx1, t.base+r.URL.Path, up)
 	if err != nil {
 		t.inflight.Add(-1)
@@ -854,6 +1003,7 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 	go post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
 	to.inflight.Add(1)
 	defer to.inflight.Add(-1)
+	to.makeRoom()
 
 	path, up, convert, prev := r.URL.Path, clone(req), false, a.tokens
 	if a.tokens > 0 {

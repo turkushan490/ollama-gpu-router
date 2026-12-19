@@ -110,7 +110,7 @@ func moveOneIdle(failed map[string]time.Time) {
 				continue
 			}
 			to := better(from, m.Name)
-			if to == nil || to.inflight.Load() > 0 {
+			if to == nil || to.inflight.Load() > 0 || to.rivalLoaded() {
 				continue
 			}
 			ok, why := moveIdle(m, from, to)

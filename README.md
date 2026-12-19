@@ -61,6 +61,10 @@ too little free memory for the model.
 OLLAMA_ROUTES=0,1,2,3,4,5,cpu
 ```
 
+`0+1` is an option too: a model that does not fit on GPU 0 is spread over both GPUs,
+for example `OLLAMA_ROUTES=0,0+1,1,cpu`. The GPUs must also be options of their own.
+
+
 - GPU 0 free → everything runs on GPU 0.
 - GPUs 0–4 busy, GPU 5 free → GPU 5.
 - All six busy → CPU.
@@ -109,7 +113,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `OLLAMA_ROUTES` | routes in order: GPU numbers or UUIDs, and `cpu` | every GPU in `nvidia-smi` order, then `cpu` |
+| `OLLAMA_ROUTES` | routes in order: GPU numbers or UUIDs, `0+1` for a model spread over two GPUs, and `cpu` | every GPU in `nvidia-smi` order, then `cpu` |
 | `ROUTER_STABLE_SECONDS` | how long a GPU must be free before it is used | `15` |
 | `ROUTER_BUSY_PERCENT` | load of other programs that makes a GPU busy | `20` |
 | `ROUTER_SPREAD` | run parallel requests on different GPUs | `true` |
