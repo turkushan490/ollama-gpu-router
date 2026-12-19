@@ -110,7 +110,7 @@ func moveOneIdle(failed map[string]time.Time) {
 				continue
 			}
 			to := better(from, m.Name)
-			if to == nil || to.inflight.Load() > 0 || to.rivalLoaded() {
+			if to == nil || to.inflight.Load() > 0 || to.rivalLoaded(from) {
 				continue
 			}
 			ok, why := moveIdle(m, from, to)
@@ -135,6 +135,9 @@ func moveIdle(m psModel, from, to *route) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	to.inflight.Add(1)
+	if from.inflight.Load() == 0 {
+		to.makeRoom() // the old copy first when both routes use the same GPU
+	}
 	resp, err := postJSON(ctx, to.base+"/api/generate", req)
 	to.inflight.Add(-1)
 	if err != nil {

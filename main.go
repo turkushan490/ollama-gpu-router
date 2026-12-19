@@ -219,19 +219,24 @@ func (r *route) rivals() []*route {
 }
 
 // rivalAnswers reports whether a request runs on another route with a GPU of this one.
-func (r *route) rivalAnswers() bool {
+// The one request that may move here from route "from" does not count.
+func (r *route) rivalAnswers(from *route) bool {
 	for _, o := range r.rivals() {
-		if o.inflight.Load() > 0 {
+		own := int64(0)
+		if o == from {
+			own = 1
+		}
+		if int64(o.inflight.Load()) > own {
 			return true
 		}
 	}
 	return false
 }
 
-// rivalLoaded reports whether another route has a model on a GPU of this one.
-func (r *route) rivalLoaded() bool {
+// rivalLoaded reports whether another route (not "from") has a model on a GPU of this one.
+func (r *route) rivalLoaded(from *route) bool {
 	for _, o := range r.rivals() {
-		if len(psOf(o)) > 0 {
+		if o != from && len(psOf(o)) > 0 {
 			return true
 		}
 	}
@@ -255,7 +260,7 @@ func (r *route) makeRoom() {
 	if !unloaded {
 		return
 	}
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && r.rivalLoaded(); {
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && r.rivalLoaded(nil); {
 		time.Sleep(200 * time.Millisecond)
 	}
 	time.Sleep(time.Second) // the driver frees the memory just after Ollama lets go
@@ -400,9 +405,9 @@ func monitor() {
 				s.busy, s.why = true, "nvidia-smi gave no data"
 			} else {
 				listed, sure, loaded := ourVRAM(r)
-				running := r.inflight.Load() > 0 || r.rivalAnswers()
+				running := r.inflight.Load() > 0 || r.rivalAnswers(nil)
 				// A model over several GPUs: Ollama does not say how much of it is on this one.
-				if r.rivalLoaded() {
+				if r.rivalLoaded(nil) {
 					sure, loaded = false, true
 				}
 				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, sure, loaded || running, now))
@@ -453,7 +458,10 @@ func (r *route) add(s sample) {
 
 // fits reports whether the route has been free, with room for needMB (full)
 // or for the min-fit share of it (partial), for the whole stable window.
-func (r *route) fits(needMB int, full bool) (bool, string) {
+func (r *route) fits(needMB int, full bool) (bool, string) { return r.fitsFrom(nil, needMB, full) }
+
+// fitsFrom is fits for a model that moves here from route "from".
+func (r *route) fitsFrom(from *route, needMB int, full bool) (bool, string) {
 	if r.cpu {
 		return true, ""
 	}
@@ -462,7 +470,7 @@ func (r *route) fits(needMB int, full bool) (bool, string) {
 	if len(r.hist) < 2 {
 		return false, "still measuring"
 	}
-	if r.rivalAnswers() {
+	if r.rivalAnswers(from) {
 		return false, "its GPU is answering a request of another option"
 	}
 	limit := needMB
@@ -493,7 +501,7 @@ func (r *route) fitsMem(needMB int) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.hist) < 2 || r.rivalAnswers() {
+	if len(r.hist) < 2 || r.rivalAnswers(nil) {
 		return false
 	}
 	cut := time.Now().Add(-time.Duration(*stableSec) * time.Second)
@@ -691,7 +699,7 @@ func better(cur *route, model string) *route {
 		if r.cpu || (*spread && r.inflight.Load() > 0) {
 			continue
 		}
-		if ok, _ := r.fits(need, true); ok {
+		if ok, _ := r.fitsFrom(cur, need, true); ok {
 			return r
 		}
 		// From the CPU, a GPU that another program uses is still much faster.
@@ -910,7 +918,20 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	defer cancel1()
 	t.inflight.Add(1)
 	t.makeRoom()
+	stop, early := func() {}, &atomic.Pointer[route]{}
+	if canMove {
+		stop, early = watchStart(t, model, cancel1)
+	}
 	resp, err := postJSON(ctx1, t.base+r.URL.Path, up)
+	stop()
+	if to := early.Load(); to != nil && r.Context().Err() == nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		t.inflight.Add(-1)
+		moveTo(to, t, r, isChat, req, &acc{}, newWriter(w, clientStream))
+		return
+	}
 	if err != nil {
 		t.inflight.Add(-1)
 		http.Error(w, `{"error":"backend unavailable"}`, 502)
@@ -968,15 +989,15 @@ func generate(w http.ResponseWriter, r *http.Request) {
 			}
 			// Move before anything was written, or once the visible answer has
 			// started (not in the middle of the thinking part or a tool call).
-			// From the CPU also while it is still thinking: the GPU starts the thinking
-			// over (it is many times faster), nothing visible was written yet.
-			cpuThinking := t.cpu && a.content.Len() == 0 && a.thinking.Len() > 0
+			// Also while it is still thinking when the new route is many times faster:
+			// it starts the thinking over, nothing visible was written yet.
+			thinking := a.content.Len() == 0 && a.thinking.Len() > 0
 			if moving == nil && canMove && len(a.toolCalls) == 0 && time.Since(lastCheck) >= time.Second &&
-				(a.tokens == 0 || a.content.Len() > 0 || cpuThinking) {
+				(a.tokens == 0 || a.content.Len() > 0 || thinking) {
 				lastCheck = time.Now()
-				if to := better(t, model); to != nil {
-					if cpuThinking {
-						log.Printf("%s %s: thinking on the CPU, starting it over on option %d %s", r.URL.Path, model, to.n, to.name)
+				if to := better(t, model); to != nil && (!thinking || restartThinking(t, to)) {
+					if thinking {
+						log.Printf("%s %s: thinking on option %d %s, starting it over on option %d %s", r.URL.Path, model, t.n, t.name, to.n, to.name)
 						a.thinking.Reset()
 						a.tokens = 0
 					}
@@ -997,12 +1018,49 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	out.finish(a, isChat)
 }
 
-// moveTo continues an answer on route "to" after stopping it on "from".
+// restartThinking reports whether starting the thinking over on "to" is worth it: from
+// the CPU always, from a GPU only when the whole model fits a single higher GPU.
+func restartThinking(from, to *route) bool {
+	return from.cpu || to.parts == nil
+}
+
+// watchStart looks for a higher route while a request has no first word yet (the model
+// loads or reads the prompt) and cancels the request when there is one. Call stop when
+// the answer starts; after that early no longer changes.
+func watchStart(cur *route, model string, cancel func()) (stop func(), early *atomic.Pointer[route]) {
+	early = &atomic.Pointer[route]{}
+	done, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		if cur == routes[0] {
+			return
+		}
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				if to := better(cur, model); to != nil && restartThinking(cur, to) {
+					early.Store(to)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done); <-ended }, early
+}
+
+// moveTo continues an answer on route "to" after stopping it on "from". When a still
+// higher route becomes free it moves on again.
 func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a *acc, out *writer) {
 	model, _ := req["model"].(string)
 	go post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
 	to.inflight.Add(1)
-	defer to.inflight.Add(-1)
+	release := sync.OnceFunc(func() { to.inflight.Add(-1) })
+	defer release()
 	to.makeRoom()
 
 	path, up, convert, prev := r.URL.Path, clone(req), false, a.tokens
@@ -1041,7 +1099,19 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 	log.Printf("%s %s: option %d %s became free, moving there from option %d after %d tokens",
 		r.URL.Path, model, to.n, to.name, from.n, a.tokens)
 
-	resp, err := postJSON(r.Context(), to.base+path, up)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop, early := watchStart(to, model, cancel)
+	resp, err := postJSON(ctx, to.base+path, up)
+	stop()
+	if b := early.Load(); b != nil && r.Context().Err() == nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		release()
+		moveTo(b, to, r, isChat, req, a, out)
+		return
+	}
 	if err != nil || resp.StatusCode != 200 {
 		if resp != nil {
 			resp.Body.Close()
@@ -1052,12 +1122,37 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 	}
 	defer resp.Body.Close()
 	rd := bufio.NewReaderSize(resp.Body, 1<<16)
+	var next *route
+	lastCheck := time.Now()
 	for {
 		line, err := rd.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
 			var c map[string]any
 			if json.Unmarshal(line, &c) != nil {
 				break
+			}
+			if to != routes[0] && c["done"] != true && len(a.toolCalls) == 0 && !hasToolCall(c) && time.Since(lastCheck) >= time.Second {
+				lastCheck = time.Now()
+				if b := better(to, model); b != nil && (a.content.Len() > 0 || a.tokens == 0 || restartThinking(to, b)) {
+					next = b
+				}
+			}
+			if next != nil && (c["done"] == true || hasToolCall(c)) {
+				next = nil
+			}
+			if next != nil {
+				piece, s := pieceOf(c, isChat || path == "/api/chat"), a.content.String()
+				if s == "" || (piece != "" && strings.TrimLeft(piece, " \n\t") != piece) || strings.TrimRight(s, " \n\t") != s {
+					if s == "" {
+						a.thinking.Reset()
+						a.tokens = 0
+					}
+					cancel()
+					resp.Body.Close()
+					release()
+					moveTo(next, to, r, isChat, req, a, out)
+					return
+				}
 			}
 			if convert {
 				line = chatLineToGen(line)
@@ -1086,6 +1181,11 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 		}
 	}
 	out.finish(a, isChat)
+}
+
+func hasToolCall(c map[string]any) bool {
+	m, _ := c["message"].(map[string]any)
+	return m != nil && m["tool_calls"] != nil
 }
 
 // pieceOf returns the visible text of one stream line.
