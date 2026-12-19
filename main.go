@@ -90,8 +90,8 @@ type route struct {
 
 // ownMem works out how much of a GPU's used memory is ours. What Ollama lists is
 // not enough on its own:
-//   - some models are listed with 0 bytes of VRAM while they fill the GPU (models
-//     split between GPU and CPU), and a model that is still loading is not listed;
+//   - some models are listed far too small (gemma4:26b, a 17 GB file, as 1.5 GB
+//     while it filled a 16 GB GPU), and a model that is still loading is not listed;
 //   - a model that unloads leaves the list before the driver has freed its memory.
 //
 // Counted as another program's, that memory keeps the GPU "full", and the next
@@ -104,12 +104,13 @@ type ownMem struct {
 
 const unloadGrace = 8 * time.Second
 
-// see returns our part of the used memory. listed is the VRAM Ollama reports;
-// active means a model is loaded on the route or a request is running there.
-func (o *ownMem) see(used, listed int, active bool, now time.Time) int {
+// see returns our part of the used memory. listed is the VRAM Ollama reports, sure
+// whether that number can be right; active means a model is loaded on the route or
+// a request is running there.
+func (o *ownMem) see(used, listed int, sure, active bool, now time.Time) int {
 	mb := listed
-	if mb == 0 && active {
-		mb = max(used-o.base, 0)
+	if active && !sure {
+		mb = max(listed, used-o.base)
 	}
 	if mb >= o.mb || now.After(o.until) {
 		o.mb, o.until = mb, now.Add(unloadGrace)
@@ -278,8 +279,8 @@ func monitor() {
 			if !ok {
 				s.busy, s.why = true, "nvidia-smi gave no data"
 			} else {
-				listed, loaded := ourVRAM(r)
-				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, loaded || r.inflight.Load() > 0, now))
+				listed, sure, loaded := ourVRAM(r)
+				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, sure, loaded || r.inflight.Load() > 0, now))
 				switch {
 				case v[3] > *busyPct || v[4] > *busyPct:
 					s.busy, s.why = true, fmt.Sprintf("video engine busy (enc %d%%, dec %d%%)", v[3], v[4])
@@ -370,21 +371,40 @@ func (r *route) minFree() int {
 	return low
 }
 
-// ourVRAM is the VRAM Ollama lists for the route, and whether a model is loaded there.
-func ourVRAM(r *route) (int, bool) {
-	var ps struct {
-		Models []struct {
-			SizeVRAM int64 `json:"size_vram"`
-		} `json:"models"`
+// ourVRAM is the VRAM Ollama lists for the route, whether that can be right, and
+// whether a model is loaded there.
+func ourVRAM(r *route) (mb int, sure, loaded bool) {
+	models := psOf(r)
+	mb, sure = listedVRAM(models)
+	return mb, sure, len(models) > 0
+}
+
+// listedVRAM adds up what Ollama lists. A model listed with less than half the size
+// of its file is listed wrong; nothing listed says nothing about a model that loads.
+func listedVRAM(models []psModel) (mb int, sure bool) {
+	sure = len(models) > 0
+	for _, m := range models {
+		mb += int(m.SizeVRAM >> 20)
+		if int(m.Size>>20) < modelMB(m.Name)/2 {
+			sure = false
+		}
 	}
-	if getJSON(r.base+"/api/ps", &ps) != nil {
-		return 0, false
+	return mb, sure
+}
+
+// loadedOn returns the GPU the model is loaded on already (the first one).
+func loadedOn(model string, idleOnly bool) *route {
+	for _, r := range routes {
+		if r.cpu || (idleOnly && r.inflight.Load() > 0) {
+			continue
+		}
+		for _, m := range psOf(r) {
+			if normName(m.Name) == normName(model) {
+				return r
+			}
+		}
 	}
-	var n int64
-	for _, m := range ps.Models {
-		n += m.SizeVRAM
-	}
-	return int(n >> 20), len(ps.Models) > 0
+	return nil
 }
 
 // ---------- model sizes ----------
@@ -472,6 +492,10 @@ func choose(model string) (*route, string) {
 	if shared != nil {
 		return shared, "free, shared with a running request"
 	}
+	// No GPU has room for all of it, but one holds it already: never load it again elsewhere.
+	if r := loadedOn(model, false); r != nil {
+		return r, "already loaded there"
+	}
 	// Busy with another program but the whole model fits: still far faster than the CPU.
 	for _, r := range routes {
 		if !r.cpu && r.fitsMem(need) {
@@ -529,6 +553,9 @@ func better(cur *route, model string) *route {
 	}
 	// A model too big for any GPU: most of it on a GPU still beats all of it on the CPU.
 	if cur.cpu {
+		if r := loadedOn(model, true); r != nil {
+			return r
+		}
 		return biggestPart(need, true)
 	}
 	return nil

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -58,20 +61,53 @@ func TestOwnMemory(t *testing.T) {
 		what         string
 		sec          int
 		used, listed int
-		active       bool
+		sure, active bool
 		want         int
 	}{
-		{"empty: 207 MB of other programs", 0, 207, 0, false, 0},
-		{"loading, not listed yet", 10, 9000, 0, true, 8793},
-		{"loaded, listed with 0 VRAM", 20, 14604, 0, true, 14397},
-		{"just unloaded, memory not freed yet", 21, 14604, 0, false, 14397},
-		{"unloaded and freed", 22, 207, 0, false, 207},
-		{"another program takes the GPU later", 40, 9000, 0, false, 0},
-		{"a model Ollama lists correctly", 50, 12000, 3000, true, 3000},
+		{"empty: 207 MB of other programs", 0, 207, 0, false, false, 0},
+		{"loading, not listed yet", 10, 9000, 0, false, true, 8793},
+		{"loaded, listed as 1.1 GB", 20, 14604, 1093, false, true, 14397},
+		{"just unloaded, memory not freed yet", 21, 14604, 0, false, false, 14397},
+		{"unloaded and freed", 22, 207, 0, false, false, 207},
+		{"another program takes the GPU later", 40, 9000, 0, false, false, 0},
+		{"a model Ollama lists correctly", 50, 12000, 3000, true, true, 3000},
 	}
 	for _, s := range steps {
-		if got := o.see(s.used, s.listed, s.active, at(s.sec)); got != s.want {
+		if got := o.see(s.used, s.listed, s.sure, s.active, at(s.sec)); got != s.want {
 			t.Errorf("%s: %d MB ours, want %d", s.what, got, s.want)
 		}
+	}
+}
+
+func TestListedVRAM(t *testing.T) {
+	knownModel(17862)
+	// The numbers Ollama 0.40 really gave for gemma4:26b on the T4.
+	if mb, sure := listedVRAM([]psModel{{Name: "big", Size: 1499316875, SizeVRAM: 1146387166}}); sure || mb != 1093 {
+		t.Errorf("listed far too small: %d MB, sure=%v", mb, sure)
+	}
+	if _, sure := listedVRAM([]psModel{{Name: "big", Size: 19000 << 20, SizeVRAM: 14000 << 20}}); !sure {
+		t.Error("a full size must be trusted")
+	}
+	if _, sure := listedVRAM(nil); sure {
+		t.Error("an empty list says nothing about a model that is loading")
+	}
+}
+
+// The model is loaded on a GPU whose memory counts as full: stay there, not the CPU.
+func TestStaysWhereItIsLoaded(t *testing.T) {
+	ps := func(models string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintf(w, `{"models":[%s]}`, models) }))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+	small, large, cpu := gpuWith(1, 9688), gpuWith(2, 1794), &route{n: 3, cpu: true}
+	small.base, large.base, cpu.base = ps(""), ps(`{"name":"big:latest","size":1499316875,"size_vram":1146387166}`), ps("")
+	routes = []*route{small, large, cpu}
+	knownModel(17862)
+	if r, why := choose("big"); r != large {
+		t.Errorf("choose = option %d (%s), want the GPU it is loaded on", r.n, why)
+	}
+	if r := better(cpu, "big"); r != large {
+		t.Errorf("from the CPU: %v, want the GPU it is loaded on", r)
 	}
 }
