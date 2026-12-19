@@ -337,6 +337,11 @@ func runInstance(r *route, port int) {
 	for !stopping.Load() {
 		cmd := exec.Command(*ollamaBin, "serve")
 		cmd.Env = append(os.Environ(), fmt.Sprintf("OLLAMA_HOST=127.0.0.1:%d", port), "CUDA_VISIBLE_DEVICES="+r.devices())
+		// The driver compiles GPU code on first use (over 2 minutes with two kinds of
+		// GPU) and keeps it in the home folder, which a container update throws away.
+		if home, err := os.UserHomeDir(); err == nil && os.Getenv("CUDA_CACHE_PATH") == "" {
+			cmd.Env = append(cmd.Env, "CUDA_CACHE_PATH="+home+"/.ollama/cuda-cache", "CUDA_CACHE_MAXSIZE=4294967296")
+		}
 		pr, pw := io.Pipe()
 		cmd.Stdout, cmd.Stderr = pw, pw
 		go func() {
