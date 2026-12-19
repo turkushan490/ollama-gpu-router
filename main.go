@@ -88,25 +88,36 @@ type route struct {
 	own      ownMem
 }
 
-// ownMem remembers our own VRAM for a moment after a model unloads: Ollama stops
-// listing the model before the driver has freed its memory, and that memory must
-// not count as another program's (it would keep the GPU "full" for the whole
-// stable window, so a request sent again right away went to the CPU).
+// ownMem works out how much of a GPU's used memory is ours. What Ollama lists is
+// not enough on its own:
+//   - some models are listed with 0 bytes of VRAM while they fill the GPU (models
+//     split between GPU and CPU), and a model that is still loading is not listed;
+//   - a model that unloads leaves the list before the driver has freed its memory.
+//
+// Counted as another program's, that memory keeps the GPU "full", and the next
+// request for the very model that is loaded there goes to the CPU.
 type ownMem struct {
+	base  int // used by other programs when nothing of ours was there
 	mb    int
 	until time.Time
 }
 
 const unloadGrace = 8 * time.Second
 
-// see returns the VRAM to count as ours, given what Ollama lists now.
-func (o *ownMem) see(mb int, now time.Time) int {
-	if mb >= o.mb || now.After(o.until) {
-		o.mb = mb
-		o.until = now.Add(unloadGrace)
-		return mb
+// see returns our part of the used memory. listed is the VRAM Ollama reports;
+// active means a model is loaded on the route or a request is running there.
+func (o *ownMem) see(used, listed int, active bool, now time.Time) int {
+	mb := listed
+	if mb == 0 && active {
+		mb = max(used-o.base, 0)
 	}
-	return o.mb
+	if mb >= o.mb || now.After(o.until) {
+		o.mb, o.until = mb, now.Add(unloadGrace)
+	}
+	if !active && o.mb == 0 {
+		o.base = used
+	}
+	return min(o.mb, used)
 }
 
 var routes []*route
@@ -267,11 +278,8 @@ func monitor() {
 			if !ok {
 				s.busy, s.why = true, "nvidia-smi gave no data"
 			} else {
-				foreign := v[1] - r.own.see(ourVRAM(r), now)
-				if foreign < 0 {
-					foreign = 0
-				}
-				s.freeMB = v[0] - foreign
+				listed, loaded := ourVRAM(r)
+				s.freeMB = v[0] - (v[1] - r.own.see(v[1], listed, loaded || r.inflight.Load() > 0, now))
 				switch {
 				case v[3] > *busyPct || v[4] > *busyPct:
 					s.busy, s.why = true, fmt.Sprintf("video engine busy (enc %d%%, dec %d%%)", v[3], v[4])
@@ -362,20 +370,21 @@ func (r *route) minFree() int {
 	return low
 }
 
-func ourVRAM(r *route) int {
+// ourVRAM is the VRAM Ollama lists for the route, and whether a model is loaded there.
+func ourVRAM(r *route) (int, bool) {
 	var ps struct {
 		Models []struct {
 			SizeVRAM int64 `json:"size_vram"`
 		} `json:"models"`
 	}
 	if getJSON(r.base+"/api/ps", &ps) != nil {
-		return 0
+		return 0, false
 	}
 	var n int64
 	for _, m := range ps.Models {
 		n += m.SizeVRAM
 	}
-	return int(n >> 20)
+	return int(n >> 20), len(ps.Models) > 0
 }
 
 // ---------- model sizes ----------

@@ -50,16 +50,28 @@ func TestFirstGPUWhenItFits(t *testing.T) {
 	}
 }
 
-func TestOwnMemoryAfterUnload(t *testing.T) {
-	var o ownMem
+func TestOwnMemory(t *testing.T) {
 	now := time.Now()
-	if o.see(14000, now) != 14000 {
-		t.Fatal("loaded")
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+	var o ownMem
+	steps := []struct {
+		what         string
+		sec          int
+		used, listed int
+		active       bool
+		want         int
+	}{
+		{"empty: 207 MB of other programs", 0, 207, 0, false, 0},
+		{"loading, not listed yet", 10, 9000, 0, true, 8793},
+		{"loaded, listed with 0 VRAM", 20, 14604, 0, true, 14397},
+		{"just unloaded, memory not freed yet", 21, 14604, 0, false, 14397},
+		{"unloaded and freed", 22, 207, 0, false, 207},
+		{"another program takes the GPU later", 40, 9000, 0, false, 0},
+		{"a model Ollama lists correctly", 50, 12000, 3000, true, 3000},
 	}
-	if got := o.see(0, now.Add(time.Second)); got != 14000 {
-		t.Errorf("just unloaded: %d, want 14000 still counted as ours", got)
-	}
-	if got := o.see(0, now.Add(unloadGrace+time.Second)); got != 0 {
-		t.Errorf("after the grace time: %d, want 0", got)
+	for _, s := range steps {
+		if got := o.see(s.used, s.listed, s.active, at(s.sec)); got != s.want {
+			t.Errorf("%s: %d MB ours, want %d", s.what, got, s.want)
+		}
 	}
 }
