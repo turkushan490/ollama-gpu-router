@@ -60,6 +60,7 @@ var (
 	basePort  = flag.Int("base-port", envInt("ROUTER_BASE_PORT", 11500), "first internal port (env ROUTER_BASE_PORT)")
 	stableSec = flag.Int("stable", envInt("ROUTER_STABLE_SECONDS", 15), "seconds a GPU must stay free before it is used (env ROUTER_STABLE_SECONDS)")
 	busyPct   = flag.Int("busy", envInt("ROUTER_BUSY_PERCENT", 20), "load (%) of other programs that makes a GPU busy (env ROUTER_BUSY_PERCENT)")
+	moeFit    = flag.Float64("moe-fit", envFloat("ROUTER_MOE_FIT", 1), "share of a mixture-of-experts model a GPU must hold; below 1 for a llama.cpp with the MoE cache, which keeps the busiest experts on the GPU (env ROUTER_MOE_FIT)")
 	minFit    = flag.Float64("min-fit", envFloat("ROUTER_MIN_FIT", 0.5), "share of a model a GPU must hold to run it partly on the CPU (env ROUTER_MIN_FIT)")
 	spread    = flag.Bool("spread", env("ROUTER_SPREAD", "true") != "false", "run parallel requests on different GPUs when they fit (env ROUTER_SPREAD)")
 	marginMB  = flag.Int("margin-mb", envInt("ROUTER_MARGIN_MB", 1024), "VRAM needed on top of the model file (env ROUTER_MARGIN_MB)")
@@ -613,7 +614,46 @@ func invalidateSizes() {
 }
 
 func needMB(model string) int {
-	return modelMB(model)*11/10 + *marginMB
+	mb := modelMB(model)
+	if *moeFit > 0 && *moeFit < 1 && isMoE(model) {
+		mb = int(float64(mb) * *moeFit)
+	}
+	return mb*11/10 + *marginMB
+}
+
+// moe remembers which models are mixtures of experts (by name and size: a new version asks again).
+var moe sync.Map
+
+func isMoE(model string) bool {
+	key := fmt.Sprintf("%s %d", normName(model), modelMB(model))
+	if v, ok := moe.Load(key); ok {
+		return v.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := postJSON(ctx, routes[0].base+"/api/show", map[string]any{"model": model})
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var show struct {
+		Info map[string]any `json:"model_info"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&show) != nil {
+		return false
+	}
+	is := hasExperts(show.Info)
+	moe.Store(key, is)
+	return is
+}
+
+func hasExperts(info map[string]any) bool {
+	for k, v := range info {
+		if n, ok := v.(float64); ok && n > 1 && strings.HasSuffix(k, ".expert_count") {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- choosing a route ----------

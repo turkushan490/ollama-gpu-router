@@ -118,6 +118,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 | `ROUTER_BUSY_PERCENT` | load of other programs that makes a GPU busy | `20` |
 | `ROUTER_SPREAD` | run parallel requests on different GPUs | `true` |
 | `ROUTER_IDLE_MOVE` | move idle models to a higher GPU once it is free | `true` |
+| `ROUTER_MOE_FIT` | share of a mixture-of-experts model a GPU must hold. Below 1 for a llama.cpp with the MoE cache (`LLAMA_ARG_MOE_CACHE_FIT=1`), which keeps the busiest experts on the GPU | `1` |
 | `ROUTER_MIN_FIT` | share of a model a GPU must hold to run it partly on the CPU | `0.5` |
 | `ROUTER_MARGIN_MB` | memory needed on top of the model file (context) | `1024` |
 | `ROUTER_BASE_PORT` | first internal port (one per route, inside the container) | `11500` |
