@@ -92,8 +92,8 @@ func idleMover() {
 
 // moveOneIdle moves at most one model per look (one load at a time).
 func moveOneIdle(failed map[string]time.Time) {
-	for i, from := range routes {
-		if i == 0 || from.inflight.Load() > 0 {
+	for _, from := range routes {
+		if from.inflight.Load() > 0 {
 			continue
 		}
 		for _, m := range psOf(from) {
@@ -134,6 +134,9 @@ func moveIdle(m psModel, from, to *route) (bool, string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	if from == to {
+		to.heal(m.Name)
+	}
 	to.inflight.Add(1)
 	if from.inflight.Load() == 0 {
 		to.makeRoom() // the old copy first when both routes use the same GPU
@@ -148,7 +151,7 @@ func moveIdle(m psModel, from, to *route) (bool, string) {
 		return false, "load failed: " + resp.Status
 	}
 	// Loaded on the higher route; drop the old copy unless a request started on it meanwhile.
-	if from.inflight.Load() == 0 {
+	if from != to && from.inflight.Load() == 0 {
 		post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": m.Name, "keep_alive": 0}))
 	}
 	for _, x := range psOf(to) {

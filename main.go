@@ -85,6 +85,9 @@ type route struct {
 	base     string
 	proxy    *httputil.ReverseProxy
 	inflight atomic.Int64
+	stay     atomic.Int64 // requests in flight that can not move to another copy
+	healMu   sync.Mutex
+	healed   sync.Map // model -> when its half-loaded copy was last loaded again
 	mu       sync.Mutex
 	hist     []sample
 	own      ownMem
@@ -759,6 +762,10 @@ func better(cur *route, model string) *route {
 		}
 		return biggestPart(need, true)
 	}
+	// Its own GPU, when the model is partly on the CPU there and all of it fits now.
+	if cur.healable(model) {
+		return cur
+	}
 	return nil
 }
 
@@ -847,6 +854,8 @@ func routed(w http.ResponseWriter, r *http.Request) {
 	r.ContentLength = int64(len(body))
 	t.inflight.Add(1)
 	defer t.inflight.Add(-1)
+	t.stay.Add(1)
+	defer t.stay.Add(-1)
 	t.proxy.ServeHTTP(w, r)
 }
 
@@ -951,18 +960,27 @@ func generate(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("%s %s -> option %d %s (%s)", r.URL.Path, model, t.n, t.name, why)
 	clientStream := req["stream"] != false
+	noteLayers(model, req)
 
 	up := clone(req)
 	up["stream"] = true
 	// Requests that may move later. Tool requests may move until a tool call
 	// was written; constrained or raw requests stay where they start.
-	canMove := t != routes[0] && pin == nil && !clientCPU && !empty && !set(req["format"]) &&
+	canMove := pin == nil && !clientCPU && !empty && !set(req["format"]) &&
 		!set(req["raw"]) && !set(req["suffix"]) && !set(req["context"]) && !set(req["template"])
 
 	ctx1, cancel1 := context.WithCancel(r.Context())
 	defer cancel1()
+	t.heal(model)
 	t.inflight.Add(1)
+	if !canMove {
+		t.stay.Add(1)
+		defer t.stay.Add(-1)
+	}
 	t.makeRoom()
+	if pin == nil {
+		keepContext(t, model, up)
+	}
 	stop, early := func() {}, &atomic.Pointer[route]{}
 	if canMove {
 		stop, early = watchStart(t, model, cancel1)
@@ -1077,9 +1095,6 @@ func watchStart(cur *route, model string, cancel func()) (stop func(), early *at
 	done, ended := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(ended)
-		if cur == routes[0] {
-			return
-		}
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
@@ -1102,7 +1117,10 @@ func watchStart(cur *route, model string, cancel func()) (stop func(), early *at
 // higher route becomes free it moves on again.
 func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a *acc, out *writer) {
 	model, _ := req["model"].(string)
-	go post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
+	if from != to {
+		go post(context.Background(), from.base+"/api/generate", mustJSON(map[string]any{"model": model, "keep_alive": 0}))
+	}
+	to.heal(model)
 	to.inflight.Add(1)
 	release := sync.OnceFunc(func() { to.inflight.Add(-1) })
 	defer release()
@@ -1141,6 +1159,7 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 		}
 	}
 	up["stream"] = true
+	keepContext(to, model, up)
 	log.Printf("%s %s: option %d %s became free, moving there from option %d after %d tokens",
 		r.URL.Path, model, to.n, to.name, from.n, a.tokens)
 
@@ -1176,7 +1195,7 @@ func moveTo(to, from *route, r *http.Request, isChat bool, req map[string]any, a
 			if json.Unmarshal(line, &c) != nil {
 				break
 			}
-			if to != routes[0] && c["done"] != true && len(a.toolCalls) == 0 && !hasToolCall(c) && time.Since(lastCheck) >= time.Second {
+			if c["done"] != true && len(a.toolCalls) == 0 && !hasToolCall(c) && time.Since(lastCheck) >= time.Second {
 				lastCheck = time.Now()
 				if b := better(to, model); b != nil && (a.content.Len() > 0 || a.tokens == 0 || restartThinking(to, b)) {
 					next = b
