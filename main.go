@@ -621,7 +621,13 @@ func needMB(model string) int {
 	if *moeFit > 0 && *moeFit < 1 && isMoE(model) {
 		mb = int(float64(mb) * *moeFit)
 	}
-	return mb*11/10 + *marginMB
+	need := mb*11/10 + *marginMB
+	// What it really took the last times beats the guess from the file: a 6.2 GB file that
+	// loads as 5.5 GB was kept off a card with 7.4 GB free.
+	if real := measuredMB(model); real > 0 {
+		need = min(need, real+*marginMB)
+	}
+	return need
 }
 
 // moe remembers which models are mixtures of experts (by name and size: a new version asks again).

@@ -120,7 +120,7 @@ To go back to plain Ollama, use the `ollama/ollama` image with the same volume.
 | `ROUTER_IDLE_MOVE` | move idle models to a higher GPU once it is free | `true` |
 | `ROUTER_MOE_FIT` | share of a mixture-of-experts model a GPU must hold. Below 1 for a llama.cpp with the MoE cache (`LLAMA_ARG_MOE_CACHE_FIT=1`), which keeps the busiest experts on the GPU | `1` |
 | `ROUTER_MIN_FIT` | share of a model a GPU must hold to run it partly on the CPU | `0.5` |
-| `ROUTER_MARGIN_MB` | memory needed on top of the model file (context) | `1024` |
+| `ROUTER_MARGIN_MB` | memory needed on top of the model file (context). Once a model was on a GPU in full, the size it really took counts instead of its file (kept in `.router-sizes.json` next to the models) | `1024` |
 | `ROUTER_BASE_PORT` | first internal port (one per route, inside the container) | `11500` |
 
 All normal Ollama variables (`OLLAMA_KEEP_ALIVE`, `OLLAMA_FLASH_ATTENTION`,

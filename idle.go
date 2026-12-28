@@ -37,6 +37,11 @@ func psOf(r *route) []psModel {
 	if getJSON(r.base+"/api/ps", &ps) != nil {
 		return nil
 	}
+	if !r.cpu {
+		for _, m := range ps.Models {
+			measure(m)
+		}
+	}
 	return ps.Models
 }
 
