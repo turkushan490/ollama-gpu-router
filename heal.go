@@ -67,6 +67,18 @@ func (r *route) healable(model string) bool {
 	return fits
 }
 
+// squeezedOut reports whether the model is loaded here with almost nothing on the GPU.
+func (r *route) squeezedOut(model string) bool {
+	if r.cpu || r.base == "" {
+		return false
+	}
+	if _, asked := layersAsked.Load(normName(model)); asked {
+		return false
+	}
+	m, ok := copyOn(r, model)
+	return ok && m.Size > 0 && m.SizeVRAM < m.Size/10
+}
+
 // heal unloads a half-loaded copy, so the request that follows loads it whole. Requests
 // that come in meanwhile wait here. Call it before counting the request as in flight.
 func (r *route) heal(model string) bool {

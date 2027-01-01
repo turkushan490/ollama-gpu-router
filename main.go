@@ -772,6 +772,18 @@ func better(cur *route, model string) *route {
 	if cur.healable(model) {
 		return cur
 	}
+	// Another program took the card while the model loaded: next to nothing of it is on
+	// this GPU, so a slower GPU with room for it is far better.
+	if cur.squeezedOut(model) {
+		for _, r := range routes {
+			if r == cur || r.cpu || r.inflight.Load() > 0 {
+				continue
+			}
+			if ok, _ := r.fits(need, true); ok {
+				return r
+			}
+		}
+	}
 	return nil
 }
 

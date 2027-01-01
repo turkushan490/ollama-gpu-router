@@ -15,6 +15,7 @@ import (
 type ollamaWith struct {
 	sync.Mutex
 	loaded, split bool
+	vramMB        int // with split: what is on the GPU, 5600 when not set
 	ctx, loads    int
 	asked         []int // num_ctx of every chat, 0 when not given
 	delay         time.Duration
@@ -36,6 +37,9 @@ func (o *ollamaWith) serve(t *testing.T) string {
 				vram := 8000 << 20
 				if o.split {
 					vram = 5600 << 20
+					if o.vramMB > 0 {
+						vram = o.vramMB << 20
+					}
 				}
 				fmt.Fprintf(w, `{"models":[{"name":"big","size":%d,"size_vram":%d,"context_length":%d}]}`, 8000<<20, vram, o.ctx)
 			} else {
@@ -112,6 +116,25 @@ func TestHalfLoadedModelStaysWithoutRoom(t *testing.T) {
 	_, o := halfLoaded(t, 7000)
 	if out := ask(ctx32); strings.Contains(out, "whole") || o.loads != 0 {
 		t.Errorf("reloaded without room: %.200s", out)
+	}
+}
+
+// Another program took the GPU during the load: the answer goes to the slower GPU.
+func TestSqueezedOutModelGoesToTheOtherGPU(t *testing.T) {
+	first, o := halfLoaded(t, 1000)
+	second := gpuWith(2, 15000)
+	second.base = (&ollamaWith{}).serve(t)
+	routes = append(routes, second)
+	if r := better(first, "big"); r != nil {
+		t.Errorf("most of it is on the GPU, yet it moved to option %d", r.n)
+	}
+	o.vramMB = 200
+	if r := better(first, "big"); r != second {
+		t.Errorf("better = %v, want the second GPU", r)
+	}
+	second.inflight.Add(1)
+	if r := better(first, "big"); r != nil {
+		t.Error("moved onto a GPU that is answering")
 	}
 }
 
